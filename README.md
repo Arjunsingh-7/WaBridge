@@ -1,17 +1,126 @@
 # WaBridge
 
-A self-hosted WhatsApp workspace: a team inbox, contacts, safe campaigns, automations, a Claude AI assistant and a REST API. It runs on top of the open-source **OpenWA** engine, which links a WhatsApp number by QR code (like WhatsApp Web), so **no Meta App ID or business verification is needed**. The official Meta Cloud API is an optional extra channel.
+A self-hosted, multi-workspace WhatsApp platform with a shared team inbox, CRM contacts, safe campaigns, keyword automations, a multi-provider AI assistant (**Google Gemini**, **Groq**, and **Anthropic Claude**), a REST API, and a **Super Admin portal** (`/platform`).
 
+Numbers connect by QR code or 8-character pairing code using the built-in **Baileys** engine by default (**no Docker or Meta App verification required**), with optional support for an external WhatsApp engine (`ENGINE_URL`) and the official **Meta Cloud API**.
+
+> ⚠️ Linking a personal/business SIM via QR is **unofficial** automation and carries ban risk. Use a dedicated number, warm it up gradually, and only message opted-in contacts. Use the official Meta Cloud API for large-scale marketing broadcasts.
+
+---
+
+## Architecture Workflow
+
+```mermaid
+flowchart TB
+    subgraph Clients["Clients & Integrations"]
+        Browser["Web App (React 19 SPA + Landing Site)"]
+        ExtAPI["External Apps (CRM, n8n, Zapier)"]
+        WAPhones["WhatsApp Users & Meta Cloud"]
+    end
+
+    subgraph Security["Express Gateway, Auth & Isolation (server/index.js)"]
+        CookieAuth["Signed Cookie Session (wb_session)\nHMAC + wid + Password Fingerprint\nCache-Control: no-store"]
+        APIKeyAuth["API Key Auth (X-WaBridge-Key)\nWorkspace Key Index"]
+        RBAC["Role & Scope Guards (access.js)\nSuper Admin / Owner / Admin / Agent"]
+        Ctx["Workspace Context Isolation (context.js)\nPer-Request AsyncLocalStorage Routing"]
+    end
+
+    subgraph Core["WaBridge Core Services"]
+        Signup["Auth & Self-Signup (/api/auth)\nInstant Active Workspace Creation"]
+        SuperAdmin["Super Admin Portal (/platform)\nLogin/Logout Audit + LLM Usage\nWorkspace Suspend / Privacy View"]
+        InboxSSE["Team Inbox + Live SSE Hub (events.js)\nPer-User ACL + Privacy Blur Redaction"]
+        PubAPI["Public REST API (/api/v1)\nLive Session Check + Safe Media Fetch"]
+        AutoAI["Automation Engine (automation.js + ai.js)\nSTOP/START -> Handoff -> Rules -> AI Drafts"]
+        Camp["Campaign Runner (campaigns.js)\nPacing, Daily Caps & Quiet Hours"]
+        OutHooks["Outbound Webhooks (outbound.js)\nSSRF Guard + HMAC-SHA256 Signed"]
+    end
+
+    subgraph Channels["WhatsApp Transport Layer"]
+        Adapter["Unified Engine Adapter (engine.js)"]
+        Baileys["Embedded Baileys (baileys.js)\nSession Lock, QR/Pairing, @lid Resolve\nMedia URL Fetch + MIME Inference"]
+        Meta["Meta Cloud API (meta.js)\nHMAC Webhook + Cloud Send"]
+        ExtEngine["Optional External Engine (ENGINE_URL)"]
+    end
+
+    subgraph Storage["Isolated Storage"]
+        PlatformDB["Platform SQLite (platform.sqlite)\nWorkspaces, Accounts, Audit Log"]
+        TenantDB["Per-Workspace SQLite (ws-*.sqlite)\nChats, Messages, Contacts, Rules"]
+        MediaStore["Workspace Media Folders (media.js)\nCSP Sandbox + Safe Extensions"]
+        LLM["AI Providers\nGemini / Groq / Claude"]
+    end
+
+    Browser --> CookieAuth
+    ExtAPI --> APIKeyAuth
+    CookieAuth --> RBAC --> Ctx
+    APIKeyAuth --> Ctx
+
+    Ctx --> Signup
+    Ctx --> SuperAdmin
+    Ctx --> InboxSSE
+    Ctx --> PubAPI
+    Ctx --> AutoAI
+    Ctx --> Camp
+    Ctx --> OutHooks
+
+    PubAPI --> Adapter
+    InboxSSE --> Adapter
+    Camp --> Adapter
+    AutoAI --> Adapter
+    AutoAI --> LLM
+
+    Adapter --> Baileys
+    Adapter --> Meta
+    Adapter --> ExtEngine
+
+    Baileys <--> WAPhones
+    Meta <--> WAPhones
+    ExtEngine <--> WAPhones
+
+    Signup --> PlatformDB
+    SuperAdmin --> PlatformDB
+    SuperAdmin -->|"Read-only + Redacted"| InboxSSE
+    Ctx --> TenantDB
+    Ctx --> MediaStore
+    InboxSSE -->|"Real-time SSE"| Browser
+    OutHooks --> ExtAPI
 ```
-Browser ──► WaBridge (port 8080) ──► OpenWA engine (port 2785) ──► WhatsApp
-                ▲                            │
-                └──── signed events ◄────────┘
+
+### Real-Time Message, AI & Privacy Flow
+
+```mermaid
+sequenceDiagram
+    participant Cust as WhatsApp Customer
+    participant WA as Baileys / Meta Channel
+    participant Srv as Express + Workspace Context
+    participant DB as Workspace SQLite
+    participant AI as Automation & LLM (Gemini/Groq/Claude)
+    participant Team as Owner / Shared Agent UI
+    participant SA as Super Admin (Privacy View)
+
+    Cust->>WA: Sends WhatsApp message
+    WA->>Srv: Inbound event -> resolve workspace DB
+    Srv->>DB: Save conversation & message
+
+    par Real-time Dashboard Updates (events.js)
+        Srv-->>Team: SSE message (plaintext for Owner / Shared Member only)
+        Srv-->>SA: SSE message (redacted text & masked media + UI blur)
+    end
+
+    Srv->>AI: Run STOP/START consent -> Handoff -> Rules -> AI
+    alt Opt-out keyword ("STOP")
+        AI->>DB: Mark opted_out = 1, drop pending drafts
+        AI->>WA: Send final confirmation (all future sends blocked 409)
+    else Matching rule or confident Auto-AI
+        AI->>WA: Send reply via Baileys / Meta
+    else Approve mode or Low confidence
+        AI->>DB: Save pending AI draft
+        AI-->>Team: Notify Inbox for human review/send
+    end
+
+    WA-->>Srv: Delivery / read tick (messages.update)
+    Srv->>DB: Update message status
+    Srv-->>Team: Push live status update
 ```
-
-* **WaBridge** (this folder) provides the new UI/UX, users and roles, inbox, CRM, campaigns, automations, AI, webhooks and the public API.
-* **OpenWA engine** (`rmyndharis/openwa` Docker image, MIT licence) holds the WhatsApp sessions. It is used unchanged, so you can update it any time.
-
-> ⚠️ Linking a number this way is **unofficial** automation and always carries some ban risk. Use a dedicated number, warm it up slowly, and only message people who agreed to hear from you. For large marketing sends, use the official channel.
 
 ---
 
@@ -19,165 +128,103 @@ Browser ──► WaBridge (port 8080) ──► OpenWA engine (port 2785) ─�
 
 | What | Required? | Where it comes from | Where it goes |
 |---|---|---|---|
-| A phone with WhatsApp or WhatsApp Business, using a **dedicated number** | ✅ | Your SIM | Scan the QR in *WhatsApp numbers* |
-| `OPENWA_API_KEY` | ✅ (auto) | Generated by `windows\setup.ps1` | `.env` |
-| `WABRIDGE_SECRET` | ✅ (auto) | Generated by `windows\setup.ps1` | `.env` |
-| `OPENWA_API_KEY_PEPPER` | ✅ (auto) | Generated by `windows\setup.ps1` | `.env` |
-| Admin email and password | ✅ | You choose them on the first visit | WaBridge sign-up screen |
-| Anthropic API key (`sk-ant-…`) | Optional, for AI replies | console.anthropic.com → API keys | *Automations & AI → AI assistant* or `ANTHROPIC_API_KEY` |
-| Meta **Phone Number ID** | Optional, official channel | WhatsApp Manager → API setup | *Integrations → Official API* |
-| Meta **WABA ID** | Optional | WhatsApp Manager → API setup | same |
-| Meta **permanent access token** (System User) | Optional | Business Settings → System users → Generate token (`whatsapp_business_messaging`, `whatsapp_business_management`) | same |
-| Meta **App secret** | Optional | developers.facebook.com → your App → Settings → Basic | same |
-| Meta **Verify token** | Optional | Auto-generated by WaBridge | Paste into the Meta webhook settings |
-| Public HTTPS URL (e.g. Cloudflare Tunnel) | Only for Meta webhooks | `cloudflared tunnel --url http://localhost:8080` | Meta webhook = `https://…/hooks/meta` |
-
-Your **Meta Business ID alone is not enough** for the official API. You also need an App, a WABA, a phone number registered on the Cloud API, and a token. The QR-linked (unofficial) channel needs none of these.
+| Dedicated phone with WhatsApp / WhatsApp Business | ✅ | Your SIM | Scan QR in **WhatsApp numbers** |
+| Node.js `>=22.5.0` (built-in `node:sqlite`) | ✅ | nodejs.org | Local server / Docker / Render |
+| `WABRIDGE_SECRET` | ✅ (auto-generated if omitted locally) | Random 32+ char string | `.env` or Render Environment |
+| `SUPER_ADMIN_EMAIL`, `SUPER_ADMIN_PASSWORD` (8+ chars), `SUPER_ADMIN_NAME` | Recommended | Your chosen credentials | `.env` or Render Environment (`/platform`) |
+| `GEMINI_API_KEY` / `GROQ_API_KEY` / `ANTHROPIC_API_KEY` | Optional (for AI) | Google AI Studio / Groq / Anthropic Console | Workspace **Settings → AI** (or env for primary workspace only) |
+| `META_PHONE_NUMBER_ID`, `META_WABA_ID`, `META_ACCESS_TOKEN`, `META_APP_SECRET`, `META_VERIFY_TOKEN` | Optional (official channel) | Meta WhatsApp Manager / App Settings | **Integrations → Official API** or env |
+| `ENGINE_URL` & `ENGINE_API_KEY` | Optional (external engine only) | External engine host | `.env` (leave unset for embedded Baileys) |
 
 ---
 
-## 2. Install on Windows (Docker Desktop, recommended)
+## 2. Run Locally or Deploy on Render
 
-1. Install or update **Docker Desktop** with the WSL 2 backend, then start it and wait for *Engine running*.
-2. Unzip `WaBridge.zip`, for example to `C:\WaBridge`.
-3. Double-click **`Start WaBridge.bat`**. It:
-   * creates `.env` with random secrets,
-   * downloads the OpenWA engine and builds WaBridge (first run: about 5 minutes, about 1 GB),
-   * opens http://localhost:8080.
-4. Create your admin account. You become the admin.
-5. Go to **WhatsApp numbers → Add number**, give it a name, and scan the QR with the phone (WhatsApp → ⋮ → *Linked devices* → *Link a device*). You can also use **Use phone number** for an 8-character pairing code.
-6. Done. Messages now arrive live in **Inbox**.
-
-Daily use: `Start WaBridge.bat` / `Stop WaBridge.bat`. More commands:
+### Option A: Local (Node.js 22.5+, Embedded Baileys — No Docker Needed)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File windows\manage.ps1 logs      # live logs
-powershell -ExecutionPolicy Bypass -File windows\manage.ps1 status    # container status
-powershell -ExecutionPolicy Bypass -File windows\manage.ps1 backup    # backup to .\backups
-powershell -ExecutionPolicy Bypass -File windows\manage.ps1 update    # newer engine (change OPENWA_VERSION in .env first)
-powershell -ExecutionPolicy Bypass -File windows\manage.ps1 test      # end-to-end smoke test
-```
-
-**Laptop tips:** turn off sleep while plugged in (Settings → System → Power), and enable *Start Docker Desktop when you sign in*. Numbers reconnect automatically after a restart (`AUTO_START_SESSIONS`).
-
-### Without Docker for WaBridge (Node.js 22.19+)
-
-The engine still runs in Docker; only WaBridge runs from Node:
-
-```powershell
-docker compose up -d openwa
-copy .env.example .env      # fill OPENWA_API_KEY etc., and uncomment the three "without Docker" lines
+git clone https://github.com/dex3938-arch/Wabridge.git
+cd Wabridge
+copy .env.example .env      # fill WABRIDGE_SECRET, SUPER_ADMIN_EMAIL, SUPER_ADMIN_PASSWORD
 npm ci
 npm run build
 npm start                   # http://localhost:8080
 ```
 
-In that case the engine has to reach WaBridge on your PC: set `WABRIDGE_PUBLIC_URL=http://host.docker.internal:8080` in `.env`, and add `host.docker.internal` to the engine's `SSRF_ALLOWED_HOSTS` in `docker-compose.yml`.
+1. Open `/signup` to create a new business workspace (activates immediately — no manual approval required) or sign in at `/login` with your Super Admin credentials.
+2. Go to **WhatsApp numbers → Add number** and scan the QR code (**WhatsApp → ⋮ → Linked devices → Link a device**), or click **Use phone number** for a pairing code.
+
+### Option B: Render Deployment (`render.yaml`)
+
+1. Connect this repo on **Render** (`buildCommand: npm install && npm run build`, `startCommand: npm start`).
+2. Set `SUPER_ADMIN_EMAIL`, `SUPER_ADMIN_PASSWORD` (8+ chars), `SUPER_ADMIN_NAME`, `WABRIDGE_SECRET`, `COOKIE_SECURE=true`, and `TZ=Asia/Kolkata`.
+3. **Important for production:** Attach a **Render persistent disk** mounted at `/app/data` on paid plans so SQLite databases and linked WhatsApp credentials (`data/sessions`) survive deploys and restarts.
 
 ---
 
-## 3. Test that everything works
+## 3. Roles, Multi-Workspace Isolation & Privacy
 
-1. **Health:** the top bar shows **Engine online** and **Live**.
-2. **Link a number:** its card turns **Connected**.
-3. **Inbound:** send a WhatsApp message *to* the linked number from another phone. It appears in **Inbox** instantly.
-4. **Outbound:** reply from the inbox. Ticks go ✓ → ✓✓ → blue when read.
-5. **Automations:** *Automations & AI → Add starter rules*, then message the number "price". The auto-reply arrives after a short, human-like delay.
-6. **Simulator:** type any text in *Test your automations*. Nothing is sent.
-7. **AI:** paste your Anthropic key, write a knowledge base, and use *Try it*.
-8. **Campaign:** tag 2–3 friends who agreed, create a campaign, *Send test*, then start it.
-9. **API:** *Integrations → API keys → Create*, then copy a curl example.
-10. **Automated check:** `windows\manage.ps1 test` runs 22 end-to-end checks with no phone needed. It leaves two sample contacts tagged `smoke-test` and one *Smoke Tester* chat, which you can delete.
+| Role | Access Scope |
+|---|---|
+| **Super Admin** (`/platform`) | Views all workspaces, active numbers, today/week metrics, login/logout audit events, and each workspace's chosen LLM provider/model. Can suspend/reactivate workspaces, reset locked-out owner passwords, close/open sign-ups, and open a **read-only Privacy View** where customer chat previews, message bodies, notes, attachments, and live SSE payloads are **blurred and redacted** server-side. |
+| **Owner** | Full control of their isolated workspace (`data/workspaces/ws-*.sqlite`), WhatsApp numbers, API keys, webhooks, campaigns, billing/settings, and sharing specific chats with team members. |
+| **Admin (`all` chats)** | Manages numbers, contacts, campaigns, automations, templates, integrations (API keys & webhooks), and sees all workspace chats. |
+| **Admin (`selected` chats)** | Manages numbers, contacts, campaigns, and automations, but **only sees Inbox chats explicitly shared by the Owner** (no `/api/activity`, `/groups`, API keys, or webhooks). |
+| **Agent** | Only sees and replies inside Inbox conversations shared with them by the Owner (real-time SSE updates, notes, and contacts are filtered strictly to shared chats). |
 
 ---
 
-## 4. Features
+## 4. Key Features
 
-**Engine features (all of OpenWA)**
-* Multi-number sessions: QR or pairing code, proxy per number, start, stop, restart, unlink.
-* Send text, image, video, audio, document, location and poll; receive everything; delivery and read status.
-* Groups, channels, labels, status, catalog, profile and calls are all reachable from **Engine API explorer** or `/api/v1/engine/*`.
-
-**Added by WaBridge**
-* **Team inbox:** live updates, assign to teammates, open/pending/closed, internal notes, tags, quick replies (`/shortcut`), attachments, AI-drafted replies, history import (*Sync chats*), group chats.
-* **Users and roles:** admin and agent logins, instead of sharing an API key.
-* **Contacts CRM:** CSV import with column mapping, custom fields (`{{city}}`), tags, consent tracking, *on WhatsApp* check, export.
-* **Safe campaigns:** a 5-step wizard with:
-  * tag-based audiences and opt-in only (by default);
-  * spintax `{Hi|Hello}` and variables, media, test send, scheduling;
-  * random gaps, daily caps, quiet hours, and auto-pause after repeated failures;
-  * a live progress view, retry failed, duplicate, and reply-rate tracking.
-* **Automations:** welcome, keyword (contains/exact/starts/regex, Hindi/Hinglish friendly), away (business hours) and catch-all rules; cooldowns, priorities, auto-tagging, per-number rules, a simulator.
-* **AI assistant (Claude):**
-  * persona and knowledge base, hand-off keywords ("agent", "human"), per-chat rate limit;
-  * human takeover: bots stay quiet after a person replies;
-  * automatic model fallback on refusals.
-* **Consent:** STOP/UNSUBSCRIBE (and START) handled automatically, and opted-out contacts are always skipped.
-* **Warm-up guidance and daily limits per number,** plus the engine's own send pacing.
-* **Official Meta Cloud API (optional):**
-  * a second channel with approved-template campaigns;
-  * an inbound webhook with signature check;
-  * `channel: "auto"` API fallback when no linked number is online.
-* **Integrations:** signed outgoing webhooks (message.received, message.sent, message.status, contact.opted_out, session.status, campaign.completed, …), API keys, a REST API.
-* **Overview dashboard:** 14-day chart, delivery and read rates, median first-reply time, top automations, activity log, light and dark theme, mobile layout.
+- **Team Inbox & WhatsApp Web Privacy Blur:** Real-time SSE updates, assign chats to teammates, `Open` / `Pending` / `Closed` queues, internal notes, slash quick replies (`/shortcut`), attachments (`CSP: sandbox` protected), clear/delete history, optional client-side privacy blur toggle (`Eye / EyeOff`), and locked server-redacted blur for Super Admin viewing.
+- **Multi-Provider AI Automation:**
+  - **Google Gemini** (`gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-4-neon`)
+  - **Groq** (`llama-3.3-70b-versatile`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `llama-3.1-8b-instant`)
+  - **Anthropic Claude** (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`)
+  - Auto-reply vs human draft-approval queue, confidence gating, automatic lead extraction, human hand-off keywords, and takeover pause.
+- **Compliance & Consent Guardrails:** Automatic `STOP` / `START` handling enforced across Inbox, Automations, AI, Campaigns, and Public API v1 (`409 OPTED_OUT`), plus quiet hours, daily limits, random send delays, and SSRF URL checks (`assertSafeHttpUrl`).
+- **Contacts CRM & Safe Campaigns:** CSV import with custom fields (`{{city}}`), tags, WhatsApp registration check, 5-step campaign builder, spintax `{Hi|Hello}`, test send, scheduling, and reply-rate tracking.
 
 ---
 
-## 5. Public API (for your website, CRM or n8n)
+## 5. Public REST API (`/api/v1`)
 
-Send the header `X-WaBridge-Key: wb_live_…` (create the key in *Integrations → API keys*).
+Authenticate with `X-WaBridge-Key: wb_live_…` (created by the Owner or an All-Chats Admin in **Integrations → API keys**):
 
-| Method | Path | Body |
+| Method | Path | Body / Description |
 |---|---|---|
-| POST | `/api/v1/messages` | `{ "to": "919876543210", "text": "Hi", "numberId?": "…", "channel?": "auto\|openwa\|meta", "media?": { "type": "image\|video\|audio\|document", "url" or "base64", "filename", "mimetype" } }` |
-| POST | `/api/v1/messages/template` | `{ "to", "templateName" or "templateId", "variables": { … } }` |
-| GET | `/api/v1/messages/:id` | Status of a sent message |
-| POST | `/api/v1/contacts` | `{ "phone", "name", "email", "tags": [], "optedIn": true }` |
-| GET | `/api/v1/numbers` | Linked numbers and their status |
-| GET | `/api/v1/conversations?phone=` | Conversations for a phone |
-| ANY | `/api/v1/engine/<path>` | Passthrough to the OpenWA engine `/api/<path>` |
+| `GET` | `/api/v1/numbers` | Live linked numbers and connection status |
+| `POST` | `/api/v1/messages` | `{ "to": "919876543210", "text?": "Invoice", "numberId?": "...", "channel?": "auto\|whatsapp\|meta", "media?": { "type": "image\|video\|audio\|document", "url" or "base64", "filename?", "mimetype?" } }` |
+| `POST` | `/api/v1/messages/template` | `{ "to": "...", "templateName" or "templateId": "...", "variables?": { ... } }` |
+| `GET` | `/api/v1/messages/:id` | Check delivery/read status (`pending`, `sent`, `delivered`, `read`, `failed`) |
+| `POST` | `/api/v1/contacts` | `{ "phone": "...", "name?": "...", "email?": "...", "tags?": [], "optedIn?": true }` |
+| `GET` | `/api/v1/conversations?phone=` | List workspace conversations |
+| `ANY` | `/api/v1/engine/sessions/<ownId>/...` | Scoped passthrough for your own session actions |
 
-Outgoing webhooks carry `X-WaBridge-Signature: sha256=<HMAC of raw body>`.
+Outbound webhooks deliver **HMAC-SHA256** signed JSON payloads (`X-WaBridge-Signature: sha256=...`) with SSRF protection against private/local targets.
 
 ---
 
-## 6. Website contact form → WaBridge (optional)
-
-Your marketing site's contact form can create contacts in WaBridge, tagged `website-lead`, with the message saved in their notes:
-
-1. Set `LEAD_FORM_ORIGINS=https://www.your-domain.com` in `.env` (your website's exact address), then restart.
-2. Point the site's form at `https://<your WaBridge address>/api/public/leads`. WaBridge must be reachable over HTTPS; see the next section.
-
-The endpoint stays switched off until an origin is listed. It accepts at most 10 kB per request and 5 leads per visitor every 10 minutes, and silently drops bots that fill the hidden spam-trap field.
-
-## 7. Expose it to the internet (optional)
-
-You only need this for Meta webhooks or remote access. Keep the dashboard private otherwise.
+## 6. Verification & Tests
 
 ```powershell
-winget install Cloudflare.cloudflared
-cloudflared tunnel --url http://localhost:8080
+npm test               # Unit tests (consent keywords, AI JSON parsing, provider detection)
+npm run check          # Smoke tests
+npm run test:features  # End-to-end suite (multi-workspace RBAC, SSE, AI, campaigns, opt-out)
 ```
 
-Use the printed `https://….trycloudflare.com` URL. For a permanent domain, create a named tunnel and protect it with Cloudflare Access. Set `COOKIE_SECURE=true` when serving over HTTPS.
-
 ---
 
-## 8. Troubleshooting
+## 7. Troubleshooting
 
-| Problem | Fix |
+| Problem | Cause & Fix |
 |---|---|
-| **Engine offline** | `windows\manage.ps1 logs`. The first start takes 1–2 minutes. Check that Docker Desktop is running. |
-| QR never appears | Restart the number. Make sure Docker has at least 2 GB of RAM (Docker Desktop → Settings → Resources). |
-| Stuck at "Linking…" after scanning | Wait up to 2 minutes (WSL 2 is slow on the first link), then restart the number. |
-| Phone asks to **create a passkey** and never links | A WhatsApp-side restriction on that account (OpenWA issue #560). Use another number, and don't reserve a WhatsApp username on the bot number. |
-| A first message to a new contact never arrives | WhatsApp sometimes drops first contact (OpenWA issue #830). Ask customers to message you first, or use the official channel. |
-| "Daily limit reached" / 429 | Your number's daily limit or engine warm-up pacing. Wait, or raise it carefully. |
-| Messages not appearing in the inbox | *Settings → Engine* must show the event URL `http://wabridge:8080/hooks/openwa`. Restart the number to re-register it. |
-| Forgot the admin password | Ask another admin to reset it in *Team*. Otherwise delete the `wabridge_wabridge-data` volume to start over. |
-
-Data lives in two Docker volumes: `wabridge_wabridge-data` (WaBridge DB and media) and `wabridge_openwa-data` (WhatsApp logins). **Anyone with these can use your WhatsApp. Keep backups private.**
+| Linked QR session resets after Render deploy | Free tier containers reset ephemeral storage on sleep/redeploy — attach a persistent disk at `/app/data` on paid plans. |
+| `401 Invalid or revoked API key` | Create a new key under **Integrations → API keys** in your workspace (`X-WaBridge-Key`). |
+| `409 Conflict` when calling `/api/v1/messages` | Either the number is disconnected/logging in (check `/api/v1/numbers`) or the recipient sent `STOP` (`OPTED_OUT`). |
+| Vercel deployment returns `500` on `/api/*` | WaBridge requires persistent SQLite + long-lived Baileys WebSockets; host the backend on Render/Docker/Node rather than Vercel serverless. |
+| Messages not appearing in Inbox | Check **WhatsApp numbers** shows `Connected` and **Live** badge is green in the top bar; use **Sync chats** to pull recent history. |
 
 ---
 
-Not affiliated with WhatsApp or Meta. OpenWA engine © its authors, MIT licence. You are responsible for following WhatsApp's terms and local law.
+Independent software. Not affiliated with WhatsApp or Meta. You are responsible for complying with WhatsApp's terms of service and applicable laws.
